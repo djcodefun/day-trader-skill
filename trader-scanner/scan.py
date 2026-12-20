@@ -7,6 +7,7 @@
     python3 scan.py orb                               # after 9:50 AM ET: opening-range breakouts so far
     python3 scan.py orb --at 10:15 --or-minutes 15    # cut the clock at 10:15 AM ET
     python3 scan.py orb --offline wall5m.json.gz --now "2026-10-19 10:15" --min-price 0
+    python3 scan.py finviz --preset breakout          # Finviz Elite export (FINVIZ_AUTH) -> trader/watchlist.json
 
 universe  Downloads Nasdaq Trader's symbol directories (nasdaqlisted.txt and
           otherlisted.txt) and keeps US-listed common stocks, ordinary shares
@@ -50,6 +51,13 @@ orb       Opening-range breakouts, 5-minute bars. The range is the first
           bar from 9:30 to the cutoff is there (a missing bar is a halt or no
           trades). Floors: --min-price 5 (last close), --min-volume 0.
 
+finviz    A Finviz Elite screener export (CSV) as the watchlist. The token is
+          read from the FINVIZ_AUTH environment variable only, never from a
+          flag, and never printed. The screen comes from --preset (breakout,
+          reclaim_ma20, oversold, gap_up, relvol), --filters (Finviz codes),
+          or --url (a finviz.com screener link; its auth= is dropped). Prints
+          the same screen's finviz.com link to check it in a browser.
+
 Bars: null closes are dropped, a bar off the 5-minute grid (the live tick,
 like 10:49:45) is dropped, and a bar counts only once it is complete
 (start + 5 minutes <= the clock). Times are New York (ET). --now pins the
@@ -77,6 +85,7 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
@@ -1027,6 +1036,167 @@ def _p(x):
     return "{:,.2f}".format(x)
 
 
+# ---------------------------------------------------------------- finviz elite
+
+FINVIZ_EXPORT = "https://elite.finviz.com/export.ashx"
+FINVIZ_SCREENER = "https://finviz.com/screener.ashx"
+FINVIZ_ENV = "FINVIZ_AUTH"
+FINVIZ_BASE = "ind_stocksonly,sh_price_o5,sh_avgvol_o1000"   # stocks only, $5+, average volume over 1M
+FINVIZ_PRESETS = {
+    "breakout": FINVIZ_BASE + ",ta_highlow20d_nh",   # new 20-day high
+    "reclaim_ma20": FINVIZ_BASE + ",ta_sma20_pca",   # price crossed above its 20-day SMA
+    "oversold": FINVIZ_BASE + ",ta_rsi_os30",        # RSI 14 under 30
+    "gap_up": FINVIZ_BASE + ",ta_gap_u3",            # gapped up 3 % or more
+    "relvol": FINVIZ_BASE + ",sh_relvol_o2",         # relative volume over 2
+}
+FINVIZ_KEEP = ("v", "f", "o", "t", "s", "c", "ft")   # screener query keys worth carrying into the export
+
+
+def finviz_query(url=None, filters=None, preset=None, order=None):
+    """-> {key: value} for the export, from a pasted screener URL, a filter string or a preset.
+    An auth= in a pasted URL is dropped: the token comes from the environment only."""
+    q = {}
+    if url:
+        parsed = urllib.parse.urlparse(url.strip())
+        if "finviz.com" not in parsed.netloc:
+            raise ScanError("--url wants a finviz.com screener link")
+        for k, v in urllib.parse.parse_qsl(parsed.query, keep_blank_values=False):
+            if k in FINVIZ_KEEP:
+                q[k] = v
+    if preset:
+        if preset not in FINVIZ_PRESETS:
+            raise ScanError("no preset %r: pick one of %s" % (preset, ", ".join(sorted(FINVIZ_PRESETS))))
+        q["f"] = FINVIZ_PRESETS[preset]
+    if filters:
+        q["f"] = ",".join(x.strip() for x in re.split(r"[,\s]+", filters) if x.strip())
+    if order:
+        q["o"] = order
+    q.setdefault("v", "111")
+    if not q.get("f") and not q.get("t") and not q.get("s"):
+        raise ScanError("give --preset, --filters or --url (a screener with no filter is the whole market)")
+    return q
+
+
+def finviz_link(q):
+    """The same screen on finviz.com, without the token, to open in a browser."""
+    return FINVIZ_SCREENER + "?" + urllib.parse.urlencode(q)
+
+
+def _fv_num(text, pct=False):
+    t = (text or "").strip().replace(",", "")
+    if t in ("", "-"):
+        return None
+    if pct and t.endswith("%"):
+        t = t[:-1]
+    try:
+        return float(t)
+    except ValueError:
+        return None
+
+
+def parse_finviz_csv(text):
+    """Finviz export CSV -> [hit]. Finviz writes BRK-B; the pack writes BRK.B."""
+    import csv
+    import io
+    body = text.lstrip("\ufeff")
+    if body.lstrip().startswith("<"):
+        raise ScanError("Finviz sent a web page, not CSV: the %s token is wrong or expired, "
+                        "or the account is not Elite" % FINVIZ_ENV)
+    rows = list(csv.DictReader(io.StringIO(body)))
+    if rows and "Ticker" not in rows[0]:
+        raise ScanError("Finviz CSV has no Ticker column (got %s)" % ", ".join(list(rows[0])[:6]))
+    hits, seen = [], set()
+    for r in rows:
+        sym = (r.get("Ticker") or "").strip().upper().replace("-", ".")
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        h = {"symbol": sym, "name": (r.get("Company") or "").strip() or None,
+             "price": _fv_num(r.get("Price")), "change_pct": _fv_num(r.get("Change"), pct=True),
+             "volume": _fv_num(r.get("Volume")), "setups": ["finviz"]}
+        for col, key in (("Sector", "sector"), ("Industry", "industry"), ("Country", "country")):
+            if r.get(col):
+                h[key] = r[col].strip()
+        if r.get("Market Cap"):
+            h["market_cap_m"] = _fv_num(r.get("Market Cap"))
+        if h["volume"] is not None:
+            h["volume"] = int(h["volume"])
+        hits.append(h)
+    return hits
+
+
+def fetch_finviz(q, token):
+    url = FINVIZ_EXPORT + "?" + urllib.parse.urlencode(dict(q, auth=token))
+    try:
+        return http_get(url, timeout=60)
+    except urllib.error.HTTPError as e:
+        code = e.code
+        e.close()
+        if code in (401, 403):
+            raise ScanError("Finviz answered HTTP %d: check the %s token (Elite > Settings)" % (code, FINVIZ_ENV))
+        if code == 429:
+            raise ScanError("Finviz answered HTTP 429 (too many requests): wait a minute and run it again")
+        raise ScanError("Finviz answered HTTP %d" % code)
+    except (urllib.error.URLError, OSError) as e:
+        # the reason never carries the URL, so the token cannot leak into the message
+        raise ScanError("could not reach elite.finviz.com: %s" % getattr(e, "reason", e))
+
+
+def cmd_finviz(a):
+    t0 = time.time()
+    now = parse_now(a.now)
+    q = finviz_query(a.url, a.filters, a.preset, a.order)
+    if a.offline:
+        if not os.path.exists(a.offline):
+            raise ScanError("no file at %s" % a.offline)
+        with open(a.offline, encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    else:
+        token = (os.environ.get(FINVIZ_ENV) or "").strip()
+        if not token:
+            raise ScanError("no %s in the environment: set it to your Finviz Elite token "
+                            "(never paste the token in the chat)" % FINVIZ_ENV)
+        progress(a, "Fetching the Finviz Elite export...")
+        text = fetch_finviz(q, token)
+    hits = parse_finviz_csv(text)
+    total = len(hits)
+    hits = [h for h in hits if (h["price"] is None or h["price"] >= a.min_price)
+            and (a.min_volume <= 0 or (h["volume"] or 0) >= a.min_volume)]
+    floored = total - len(hits)
+    if a.limit:
+        hits = hits[:a.limit]
+    link = finviz_link(q)
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "finviz",
+           "as_of": to_eastern(now).strftime("%Y-%m-%d %H:%M ET"), "universe": total, "scanned": total,
+           "failed": 0, "source": "finviz elite", "screen": {k: q[k] for k in sorted(q)}, "screen_url": link,
+           "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
+    if a.offline:
+        doc["offline"] = os.path.basename(a.offline)
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if hits else 1
+    print("Finviz Elite screen, %s ET%s." % (to_eastern(now).strftime("%a %Y-%m-%d %H:%M"),
+                                           " (offline file)" if a.offline else ""))
+    print("Filters: %s" % (q.get("f") or "(none)") + ("  order: %s" % q["o"] if q.get("o") else ""))
+    print("Same screen on the site: %s" % link)
+    print("%s stock%s matched%s." % ("{:,}".format(total), "" if total == 1 else "s",
+                                     ("; %s under --min-price / --min-volume" % "{:,}".format(floored))
+                                     if floored else ""))
+    for h in hits[:a.show]:
+        print("  %-6s %10s  %7s  vol %12s  %s" % (
+            h["symbol"], money(h["price"]) if h["price"] is not None else "-",
+            ("%+.2f%%" % h["change_pct"]) if h["change_pct"] is not None else "-",
+            "{:,}".format(h["volume"]) if h["volume"] is not None else "-", (h.get("name") or "")[:40]))
+    if len(hits) > a.show:
+        print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
+    if not a.no_write:
+        print("Wrote %s (mode finviz, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print(NOTE + " Next: pick one chart, then /trader-news TICKER and /trader-entry TICKER.")
+    return 0 if hits else 1
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Chart Scanner (trader-scanner): daily setups and opening-range breakouts.")
     sub = ap.add_subparsers(dest="cmd")
@@ -1065,12 +1235,29 @@ def main(argv=None):
     p.add_argument("--at", help="cut the clock at this New York time, HH:MM")
     p.add_argument("--until", help="no new entries after HH:MM (default: config no_entries_after, 15:30)")
     p.add_argument("--config", default="trader/config.json")
+
+    p = sub.add_parser("finviz", help="a Finviz Elite screener export -> trader/watchlist.json")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--preset", help="one of: %s" % ", ".join(sorted(FINVIZ_PRESETS)))
+    g.add_argument("--filters", help="Finviz filter codes, e.g. sh_price_o5,ta_highlow20d_nh")
+    p.add_argument("--url", help="a finviz.com screener link to copy the screen from (its auth= is ignored)")
+    p.add_argument("--order", help="Finviz sort, e.g. -volume or -change")
+    p.add_argument("--min-price", type=float, default=0.0)
+    p.add_argument("--min-volume", type=int, default=0)
+    p.add_argument("--limit", type=int, help="keep only the first N rows")
+    p.add_argument("--offline", metavar="FILE", help="a saved Finviz export CSV instead of the network")
+    p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ...Z)')
+    p.add_argument("--out", default="trader/watchlist.json")
+    p.add_argument("--no-write", action="store_true")
+    p.add_argument("--show", type=int, default=50, help="hits to print (all are written)")
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb}[a.cmd](a)
+        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "finviz": cmd_finviz}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

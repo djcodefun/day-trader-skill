@@ -57,6 +57,11 @@ The tools need Python 3.8 or newer. Nothing to pip install. The SEC tools
 email in `trader/config.json` (`"sec_user_agent": "Your Name you@example.com"`)
 or in the `SEC_USER_AGENT` environment variable.
 
+Optional: with a paid Finviz Elite account, `/trader-scanner` can use any
+Finviz screen as the watchlist. Put your Elite export token in the
+`FINVIZ_AUTH` environment variable (never in a file in the repo, never in
+the chat).
+
 ## The eleven
 
 | command | job | what it does |
@@ -129,6 +134,7 @@ polite about it.
 python3 trader-scanner/scan.py universe                                # ~5,900 US stocks, Nasdaq Trader
 python3 trader-scanner/scan.py daily                                   # pre-market setups, whole universe
 python3 trader-scanner/scan.py orb --at 10:15                          # opening-range breakouts so far
+python3 trader-scanner/scan.py finviz --preset breakout                # optional: a Finviz Elite screen
 python3 trader-news/news.py --tickers TSLA --hours 12                  # headlines, 8-Ks, today's move
 python3 trader-entry/entry.py check TSLA --setup orb                   # waiting / triggered / expired
 python3 trader-entry/entry.py watch TSLA --every 30                    # bar by bar until it triggers

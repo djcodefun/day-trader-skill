@@ -8,11 +8,12 @@ description: >-
   flag, reclaimed the 20-day average, oversold, oversold bounce) and an
   intraday opening-range breakout scan on 5-minute bars, then writes
   trader/watchlist.json for trader-news and trader-entry. Free Yahoo data,
-  bar by bar. Use when the user says "scan the market", "find me setups",
+  bar by bar, or a Finviz Elite screener export as the watchlist. Use when
+  the user says "scan the market", "find me setups",
   "what is breaking out", "opening range breakouts", "scan for bull flags",
   "oversold stocks", "pre-market scan", "build my watchlist", "what should I
-  look at today", or at the start of a trading day before /trader-news.
-argument-hint: "[universe | daily | orb] [--at HH:MM]"
+  look at today", "run my Finviz screen", or at the start of a trading day before /trader-news.
+argument-hint: "[universe | daily | orb | finviz] [--at HH:MM | --preset NAME]"
 ---
 
 # trader-scanner
@@ -33,6 +34,8 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" daily --symbols TSLA,NVDA,AMD  # or --watc
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after 9:50 AM ET -> trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 AM ET
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --preset breakout       # Finviz Elite export -> trader/watchlist.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --url "https://finviz.com/screener.ashx?v=111&f=..."
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -47,7 +50,7 @@ reason is one plain line).
 | file | what |
 | --- | --- |
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
-| `trader/watchlist.json` | written by `daily` and `orb`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
+| `trader/watchlist.json` | written by `daily`, `orb` and `finviz`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
 | `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
 
 ## The universe
@@ -131,6 +134,33 @@ weekend or holiday, after the close, or after `no_entries_after` (an expired
 setup) it prints one plain line and writes nothing. The 1:00 PM early closes
 are in the calendar.
 
+## Finviz Elite (optional, paid)
+
+`scan.py finviz` turns a Finviz Elite screener export (CSV) into
+`trader/watchlist.json`, so `/trader-news` and `/trader-entry` read it like any
+other scan. It needs a Finviz Elite account and its export token in the
+`FINVIZ_AUTH` environment variable. The token is read from there only: never
+from a flag, never printed, never written to a file. Never ask the user to
+paste the token in the chat; tell them to set the variable themselves.
+
+The screen comes from one of:
+
+| how | example |
+| --- | --- |
+| `--preset NAME` | `breakout` (new 20-day high), `reclaim_ma20` (crossed above the 20-day SMA), `oversold` (RSI under 30), `gap_up` (gap up 3 %+), `relvol` (relative volume over 2). Each adds stocks only, $5+ and average volume over 1M |
+| `--filters CODES` | `sh_price_o5,sh_avgvol_o1000,ta_highlow20d_nh`, Finviz's own filter codes |
+| `--url LINK` | a finviz.com screener link built on the site; its filters, view and sort are copied, any `auth=` in it is dropped |
+
+`--order -volume` sorts, `--min-price` / `--min-volume` add a floor after the
+export (default none), `--offline FILE` reads a saved export. Every run prints
+the same screen's finviz.com link (without the token) so the user can check
+the count on the site. A web page instead of CSV means the token is wrong or
+the account is not Elite; the tool says so in one line.
+
+Finviz is a screen of whatever its filters say, at the time of the export. It
+does not add bars, a range or a level: `/trader-entry` still fetches bars from
+Yahoo.
+
 ## Data and limits
 
 - Yahoo's chart and spark endpoints are free, unofficial and can lag. Bars are
@@ -148,6 +178,8 @@ are in the calendar.
 3. After 9:50 AM ET (10:15 is the classic): `scan.py orb`. Tell the user how
    many usable charts broke their range and when, and that a later hit is
    closer to the price now.
+   With Finviz Elite set up, `scan.py finviz --preset ...` (or the user's own
+   screener link) is a fast alternative to steps 2 and 3.
 4. The user picks one chart. Hand it on: `/trader-news TICKER` (what is moving
    it), then `/trader-entry TICKER` (the entry bar by bar). Never pick for them.
 

@@ -642,5 +642,80 @@ class Cli(unittest.TestCase):
         self.assertEqual(out["note"], "A scan is a list of charts that match a rule, not a list of stocks to buy.")
 
 
+FVCSV = os.path.join(SDIR, "finviz-export-synthetic.csv")  # made up, in the shape of a v=111 export
+
+
+class Finviz(unittest.TestCase):
+    def test_csv_parses_dedupes_and_maps_class_shares(self):
+        with open(FVCSV, encoding="utf-8") as fh:
+            hits = scan.parse_finviz_csv(fh.read())
+        self.assertEqual([h["symbol"] for h in hits], ["PLTR", "BRK.B", "CSCO", "TINY"])
+        p = hits[0]
+        self.assertEqual((p["price"], p["change_pct"], p["volume"]), (204.26, 4.86, 98765432))
+        self.assertEqual((p["name"], p["sector"], p["setups"]), ("Palantir Technologies Inc", "Technology", ["finviz"]))
+
+    def test_a_login_page_is_one_plain_error(self):
+        with self.assertRaises(scan.ScanError) as cm:
+            scan.parse_finviz_csv("<!DOCTYPE html><html>Login</html>")
+        self.assertIn("FINVIZ_AUTH", str(cm.exception))
+
+    def test_query_from_preset_filters_and_url(self):
+        q = scan.finviz_query(preset="breakout")
+        self.assertIn("ta_highlow20d_nh", q["f"])
+        self.assertEqual(q["v"], "111")
+        q = scan.finviz_query(filters="sh_price_o5, ta_rsi_os30", order="-volume")
+        self.assertEqual((q["f"], q["o"]), ("sh_price_o5,ta_rsi_os30", "-volume"))
+        q = scan.finviz_query(url="https://finviz.com/screener.ashx?v=152&f=ta_gap_u3&o=-change&auth=SECRET")
+        self.assertEqual(q, {"v": "152", "f": "ta_gap_u3", "o": "-change"})
+        self.assertNotIn("SECRET", scan.finviz_link(q))
+        for bad in ({}, {"preset": "nope"}, {"url": "https://example.com/?f=x"}):
+            with self.assertRaises(scan.ScanError):
+                scan.finviz_query(**bad)
+
+    def test_no_token_is_one_plain_error(self):
+        old = os.environ.pop("FINVIZ_AUTH", None)
+        try:
+            code, _, err = run(["finviz", "--preset", "breakout", "--no-write"])
+        finally:
+            if old is not None:
+                os.environ["FINVIZ_AUTH"] = old
+        self.assertEqual(code, 1)
+        self.assertIn("no FINVIZ_AUTH", err)
+
+    def test_the_token_never_reaches_a_message(self):
+        os.environ["FINVIZ_AUTH"] = "TOKEN123"
+        real = scan.http_get
+
+        def boom(url, timeout=20):
+            self.assertIn("auth=TOKEN123", url)
+            raise urllib.error.HTTPError(url, 403, "Forbidden", {}, io.BytesIO(b""))
+        scan.http_get = boom
+        try:
+            code, out, err = run(["finviz", "--preset", "oversold", "--no-write"])
+        finally:
+            scan.http_get = real
+            del os.environ["FINVIZ_AUTH"]
+        self.assertEqual(code, 1)
+        self.assertIn("HTTP 403", err)
+        self.assertNotIn("TOKEN123", out + err)
+
+    def test_offline_end_to_end_writes_the_watchlist(self):
+        d = tempfile.mkdtemp()
+        try:
+            out = os.path.join(d, "watchlist.json")
+            code, text, _ = run(["finviz", "--offline", FVCSV, "--preset", "breakout", "--min-price", "5",
+                                 "--out", out, "--now", "2026-12-21 09:00"])
+            self.assertEqual(code, 0)
+            self.assertIn("4 stocks matched; 1 under --min-price", text)
+            self.assertIn("https://finviz.com/screener.ashx?", text)
+            with open(out, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertEqual((doc["mode"], doc["source"]), ("finviz", "finviz elite"))
+            self.assertEqual([h["symbol"] for h in doc["hits"]], ["PLTR", "BRK.B", "CSCO"])
+            self.assertEqual(scan.symbols_from_file(out), ["PLTR", "BRK.B", "CSCO"])
+        finally:
+            shutil.rmtree(d)
+
+
 if __name__ == "__main__":
     unittest.main()
