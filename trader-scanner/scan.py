@@ -57,6 +57,9 @@ finviz    A Finviz Elite screener export (CSV) as the watchlist. The token is
           reclaim_ma20, oversold, gap_up, relvol), --filters (Finviz codes),
           or --url (a finviz.com screener link; its auth= is dropped). Prints
           the same screen's finviz.com link to check it in a browser.
+          --preset takes a list too (breakout,gap_up) or all: one export per
+          preset, merged into one watchlist, each stock once, its setups the
+          presets it matched, most presets first, then most traded.
 
 Bars: null closes are dropped, a bar off the 5-minute grid (the live tick,
 like 10:49:45) is dropped, and a bar counts only once it is complete
@@ -1142,26 +1145,140 @@ def fetch_finviz(q, token):
         raise ScanError("could not reach elite.finviz.com: %s" % getattr(e, "reason", e))
 
 
+FINVIZ_PAUSE = 1.0  # seconds between exports when several presets run
+
+
+def preset_names(text):
+    """"breakout" / "breakout,gap_up" / "all" -> [names], in FINVIZ_PRESETS order for "all"."""
+    if not text:
+        return []
+    names = []
+    for n in re.split(r"[,\s]+", text.strip().lower()):
+        if not n:
+            continue
+        for x in (list(FINVIZ_PRESETS) if n == "all" else [n]):
+            if x not in FINVIZ_PRESETS:
+                raise ScanError("no preset %r: pick from %s, or all" % (x, ", ".join(sorted(FINVIZ_PRESETS))))
+            if x not in names:
+                names.append(x)
+    return names
+
+
+def finviz_token():
+    token = (os.environ.get(FINVIZ_ENV) or "").strip()
+    if not token:
+        raise ScanError("no %s in the environment: set it to your Finviz Elite token "
+                        "(never paste the token in the chat)" % FINVIZ_ENV)
+    return token
+
+
+def _floor(hits, a):
+    return [h for h in hits if (h["price"] is None or h["price"] >= a.min_price)
+            and (a.min_volume <= 0 or (h["volume"] or 0) >= a.min_volume)]
+
+
+def merge_finviz(screens):
+    """[(preset, hits)] -> one list, each stock once, setups = every preset it matched,
+    most presets first, then most traded."""
+    merged = {}
+    for name, hits in screens:
+        for h in hits:
+            if h["symbol"] in merged:
+                if name not in merged[h["symbol"]]["setups"]:
+                    merged[h["symbol"]]["setups"].append(name)
+            else:
+                merged[h["symbol"]] = dict(h, setups=[name])
+    return sorted(merged.values(), key=lambda h: (-len(h["setups"]), -(h["volume"] or 0), h["symbol"]))
+
+
+def cmd_finviz_multi(a, names, now, t0):
+    token = None if a.offline else finviz_token()
+    if a.offline and not os.path.isdir(a.offline):
+        raise ScanError("with several presets, --offline wants a folder of <preset>.csv files")
+    screens, queries = [], {}
+    for k, name in enumerate(names):
+        q = finviz_query(preset=name, order=a.order)
+        queries[name] = q
+        if a.offline:
+            p = os.path.join(a.offline, name + ".csv")
+            if not os.path.exists(p):
+                raise ScanError("no %s.csv in %s" % (name, a.offline))
+            with open(p, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        else:
+            if k:
+                SLEEP(FINVIZ_PAUSE)
+            progress(a, "Fetching the Finviz Elite export for %s (%d of %d)..." % (name, k + 1, len(names)))
+            text = fetch_finviz(q, token)
+        screens.append((name, parse_finviz_csv(text)))
+    merged = merge_finviz(screens)
+    total = len(merged)
+    overlap = {}
+    for h in merged:
+        overlap[len(h["setups"])] = overlap.get(len(h["setups"]), 0) + 1
+    hits = _floor(merged, a)
+    floored = total - len(hits)
+    if a.limit:
+        hits = hits[:a.limit]
+    per = {name: len(hs) for name, hs in screens}
+    links = {name: finviz_link(queries[name]) for name in names}
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "finviz",
+           "as_of": to_eastern(now).strftime("%Y-%m-%d %H:%M ET"), "universe": total, "scanned": total,
+           "failed": 0, "source": "finviz elite",
+           "screen": {"presets": names, "filters": {n: queries[n]["f"] for n in names}, "o": a.order},
+           "screen_urls": links, "per_preset": per,
+           "overlap": {str(k): overlap[k] for k in sorted(overlap)},
+           "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
+    if a.offline:
+        doc["offline"] = os.path.basename(a.offline.rstrip("/\\"))
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(dict(doc, seconds=round(time.time() - t0, 1)), indent=2))
+        return 0 if hits else 1
+    print("Finviz Elite, %d screens merged, %s ET%s." % (len(names), to_eastern(now).strftime("%a %Y-%m-%d %H:%M"),
+                                                       " (offline files)" if a.offline else ""))
+    for n in names:
+        print("  %-13s %5s  %s" % (n, "{:,}".format(per[n]), links[n]))
+    print("%s unique stock%s matched at least one screen (%s)%s." % (
+        "{:,}".format(total), "" if total == 1 else "s",
+        ", ".join("%s matched %d" % ("{:,}".format(overlap[k]), k) for k in sorted(overlap)),
+        ("; %s under --min-price / --min-volume" % "{:,}".format(floored)) if floored else ""))
+    print("Most screens first, then most traded:")
+    for h in hits[:a.show]:
+        print("  %-6s %10s  %7s  vol %12s  %s" % (
+            h["symbol"], money(h["price"]) if h["price"] is not None else "-",
+            ("%+.2f%%" % h["change_pct"]) if h["change_pct"] is not None else "-",
+            "{:,}".format(h["volume"]) if h["volume"] is not None else "-", " + ".join(h["setups"])))
+    if len(hits) > a.show:
+        print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
+    if not a.no_write:
+        print("Wrote %s (mode finviz, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print("Matching more screens means more rules fired, not a better trade. " + NOTE)
+    return 0 if hits else 1
+
+
 def cmd_finviz(a):
     t0 = time.time()
     now = parse_now(a.now)
-    q = finviz_query(a.url, a.filters, a.preset, a.order)
+    names = preset_names(a.preset)
+    if len(names) > 1:
+        if a.url:
+            raise ScanError("--url is one screen: leave it out when giving several presets")
+        return cmd_finviz_multi(a, names, now, t0)
+    q = finviz_query(a.url, a.filters, names[0] if names else None, a.order)
     if a.offline:
         if not os.path.exists(a.offline):
             raise ScanError("no file at %s" % a.offline)
         with open(a.offline, encoding="utf-8", errors="replace") as fh:
             text = fh.read()
     else:
-        token = (os.environ.get(FINVIZ_ENV) or "").strip()
-        if not token:
-            raise ScanError("no %s in the environment: set it to your Finviz Elite token "
-                            "(never paste the token in the chat)" % FINVIZ_ENV)
+        token = finviz_token()
         progress(a, "Fetching the Finviz Elite export...")
         text = fetch_finviz(q, token)
     hits = parse_finviz_csv(text)
     total = len(hits)
-    hits = [h for h in hits if (h["price"] is None or h["price"] >= a.min_price)
-            and (a.min_volume <= 0 or (h["volume"] or 0) >= a.min_volume)]
+    hits = _floor(hits, a)
     floored = total - len(hits)
     if a.limit:
         hits = hits[:a.limit]
@@ -1238,14 +1355,16 @@ def main(argv=None):
 
     p = sub.add_parser("finviz", help="a Finviz Elite screener export -> trader/watchlist.json")
     g = p.add_mutually_exclusive_group()
-    g.add_argument("--preset", help="one of: %s" % ", ".join(sorted(FINVIZ_PRESETS)))
+    g.add_argument("--preset", help="one or more of %s, comma-separated, or all (merged into one watchlist)"
+                   % ", ".join(sorted(FINVIZ_PRESETS)))
     g.add_argument("--filters", help="Finviz filter codes, e.g. sh_price_o5,ta_highlow20d_nh")
     p.add_argument("--url", help="a finviz.com screener link to copy the screen from (its auth= is ignored)")
     p.add_argument("--order", help="Finviz sort, e.g. --order=-volume or --order=-change (keep the =)")
     p.add_argument("--min-price", type=float, default=0.0)
     p.add_argument("--min-volume", type=int, default=0)
     p.add_argument("--limit", type=int, help="keep only the first N rows")
-    p.add_argument("--offline", metavar="FILE", help="a saved Finviz export CSV instead of the network")
+    p.add_argument("--offline", metavar="FILE", help="a saved Finviz export CSV instead of the network "
+                   "(several presets: a folder of <preset>.csv)")
     p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ...Z)')
     p.add_argument("--out", default="trader/watchlist.json")
     p.add_argument("--no-write", action="store_true")

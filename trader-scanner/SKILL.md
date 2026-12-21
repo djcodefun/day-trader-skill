@@ -35,6 +35,7 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" orb                            # after 9:5
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --at 10:15                 # cut the clock at 10:15 AM ET
 python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --preset breakout       # Finviz Elite export -> trader/watchlist.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --preset all            # every preset merged into one watchlist
 python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --url "https://finviz.com/screener.ashx?v=111&f=..."
 ```
 
@@ -150,6 +151,16 @@ The screen comes from one of:
 | `--preset NAME` | `breakout` (new 20-day high), `reclaim_ma20` (crossed above the 20-day SMA), `oversold` (RSI under 30), `gap_up` (gap up 3 %+), `relvol` (relative volume over 2). Each adds stocks only, $5+ and average volume over 1M |
 | `--filters CODES` | `sh_price_o5,sh_avgvol_o1000,ta_highlow20d_nh`, Finviz's own filter codes |
 | `--url LINK` | a finviz.com screener link built on the site; its filters, view and sort are copied, any `auth=` in it is dropped |
+
+Several presets at once: `--preset breakout,gap_up` or `--preset all`. Finviz
+ANDs the filters of one screen, so the presets cannot be one screen (a new
+20-day high and RSI under 30 never meet). Instead the tool runs one export per
+preset, a second apart, and merges them: each stock once, its `setups` the
+presets it matched, most presets first, then most traded. It prints each
+preset's count and finviz.com link and how many stocks matched 1, 2 or 3
+screens. Matching more screens means more rules fired, not a better trade.
+`--url` is one screen and cannot be mixed with several presets; `--offline`
+then wants a folder of `<preset>.csv` files.
 
 `--order=-volume` sorts (with the `=`: a value that starts with `-` needs it), `--min-price` / `--min-volume` add a floor after the
 export (default none), `--offline FILE` reads a saved export. Every run prints

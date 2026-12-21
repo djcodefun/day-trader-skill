@@ -717,5 +717,85 @@ class Finviz(unittest.TestCase):
             shutil.rmtree(d)
 
 
+HEAD_CSV = '"No.","Ticker","Company","Sector","Industry","Country","Market Cap","P/E","Price","Change","Volume"\n'
+
+
+def fv_csv(rows):
+    """[(ticker, price, volume)] -> a v=111-shaped export."""
+    return HEAD_CSV + "".join('"%d","%s","%s Inc","Tech","Software","USA","100","10","%s","1.00%%","%d"\n'
+                              % (i + 1, t, t, p, v) for i, (t, p, v) in enumerate(rows))
+
+
+class FinvizMerge(unittest.TestCase):
+    SCREENS = {
+        "breakout": [("GM", 85.1, 75000000), ("ANT", 155.07, 565000000), ("CSCO", 130.97, 84000000)],
+        "gap_up": [("GM", 85.1, 75000000), ("KMX", 60.25, 9000000)],
+        "relvol": [("ANT", 155.07, 565000000), ("GM", 85.1, 75000000), ("PENNY", 3.0, 50000000)],
+    }
+
+    def test_preset_names(self):
+        self.assertEqual(scan.preset_names("all"), list(scan.FINVIZ_PRESETS))
+        self.assertEqual(scan.preset_names("gap_up, breakout,gap_up"), ["gap_up", "breakout"])
+        self.assertEqual(scan.preset_names(None), [])
+        with self.assertRaises(scan.ScanError):
+            scan.preset_names("breakout,nope")
+
+    def test_merge_tags_every_preset_and_sorts_by_count_then_volume(self):
+        screens = [(n, scan.parse_finviz_csv(fv_csv(rows))) for n, rows in self.SCREENS.items()]
+        merged = scan.merge_finviz(screens)
+        self.assertEqual([(h["symbol"], h["setups"]) for h in merged], [
+            ("GM", ["breakout", "gap_up", "relvol"]), ("ANT", ["breakout", "relvol"]),
+            ("CSCO", ["breakout"]), ("PENNY", ["relvol"]), ("KMX", ["gap_up"])])
+
+    def test_offline_folder_end_to_end(self):
+        d = tempfile.mkdtemp()
+        try:
+            for n, rows in self.SCREENS.items():
+                with open(os.path.join(d, n + ".csv"), "w", encoding="utf-8") as fh:
+                    fh.write(fv_csv(rows))
+            out = os.path.join(d, "watchlist.json")
+            code, text, _ = run(["finviz", "--preset", "breakout,gap_up,relvol", "--offline", d, "--min-price", "5",
+                                 "--out", out, "--now", "2026-12-21 09:00"])
+            self.assertEqual(code, 0, text)
+            self.assertIn("5 unique stocks matched at least one screen (3 matched 1, 1 matched 2, 1 matched 3); "
+                          "1 under --min-price", text)
+            self.assertIn("GM", text.split("Most screens first")[1].splitlines()[1])
+            with open(out, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            self.assertEqual(doc["per_preset"], {"breakout": 3, "gap_up": 2, "relvol": 3})
+            self.assertEqual(sorted(doc["screen_urls"]), ["breakout", "gap_up", "relvol"])
+            self.assertEqual([h["symbol"] for h in doc["hits"]], ["GM", "ANT", "CSCO", "KMX"])
+            code, _, err = run(["finviz", "--preset", "all", "--offline", d, "--no-write"])
+            self.assertEqual(code, 1)
+            self.assertIn("no reclaim_ma20.csv", err)
+        finally:
+            shutil.rmtree(d)
+
+    def test_live_runs_one_export_per_preset_and_hides_the_token(self):
+        os.environ["FINVIZ_AUTH"] = "TOKEN123"
+        real, sleep, seen = scan.http_get, scan.SLEEP, []
+
+        def fake(url, timeout=20):
+            seen.append(url)
+            for n, rows in self.SCREENS.items():
+                if scan.urllib.parse.quote(scan.FINVIZ_PRESETS[n], safe="") in url:
+                    return fv_csv(rows)
+            raise AssertionError(url)
+        scan.http_get, scan.SLEEP = fake, lambda s: None
+        try:
+            code, out, err = run(["finviz", "--preset", "breakout,gap_up,relvol", "--no-write"])
+        finally:
+            scan.http_get, scan.SLEEP = real, sleep
+            del os.environ["FINVIZ_AUTH"]
+        self.assertEqual(code, 0, err)
+        self.assertEqual(len(seen), 3)
+        self.assertNotIn("TOKEN123", out + err)
+
+    def test_url_with_several_presets_is_refused(self):
+        code, _, err = run(["finviz", "--preset", "all", "--url", "https://finviz.com/screener.ashx?f=x", "--no-write"])
+        self.assertEqual(code, 1)
+        self.assertIn("--url is one screen", err)
+
+
 if __name__ == "__main__":
     unittest.main()
