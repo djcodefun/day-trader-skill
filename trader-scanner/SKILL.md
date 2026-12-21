@@ -151,7 +151,7 @@ The screen comes from one of:
 | `--filters CODES` | `sh_price_o5,sh_avgvol_o1000,ta_highlow20d_nh`, Finviz's own filter codes |
 | `--url LINK` | a finviz.com screener link built on the site; its filters, view and sort are copied, any `auth=` in it is dropped |
 
-`--order -volume` sorts, `--min-price` / `--min-volume` add a floor after the
+`--order=-volume` sorts (with the `=`: a value that starts with `-` needs it), `--min-price` / `--min-volume` add a floor after the
 export (default none), `--offline FILE` reads a saved export. Every run prints
 the same screen's finviz.com link (without the token) so the user can check
 the count on the site. A web page instead of CSV means the token is wrong or

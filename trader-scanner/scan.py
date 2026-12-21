@@ -1241,7 +1241,7 @@ def main(argv=None):
     g.add_argument("--preset", help="one of: %s" % ", ".join(sorted(FINVIZ_PRESETS)))
     g.add_argument("--filters", help="Finviz filter codes, e.g. sh_price_o5,ta_highlow20d_nh")
     p.add_argument("--url", help="a finviz.com screener link to copy the screen from (its auth= is ignored)")
-    p.add_argument("--order", help="Finviz sort, e.g. -volume or -change")
+    p.add_argument("--order", help="Finviz sort, e.g. --order=-volume or --order=-change (keep the =)")
     p.add_argument("--min-price", type=float, default=0.0)
     p.add_argument("--min-volume", type=int, default=0)
     p.add_argument("--limit", type=int, help="keep only the first N rows")
