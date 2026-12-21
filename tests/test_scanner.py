@@ -797,5 +797,69 @@ class FinvizMerge(unittest.TestCase):
         self.assertIn("--url is one screen", err)
 
 
+class Combine(unittest.TestCase):
+    YAHOO = {"mode": "daily", "as_of": "2026-12-18 close", "hits": [
+        {"symbol": "AVGO", "setups": ["breakout_20d"], "price": 391.05, "rsi": 67.5, "volume": 100000000},
+        {"symbol": "AMZN", "setups": ["breakout_20d"], "price": 264.38, "rsi": 57.0, "volume": 89000000},
+        {"symbol": "LYB", "setups": ["oversold", "oversold_bounce"], "price": 46.99, "rsi": 24.0, "volume": 9000000},
+        {"symbol": "SHOP", "setups": ["bull_flag"], "price": 165.71, "rsi": 60.0, "volume": 8000000}]}
+    FINVIZ = {"mode": "finviz", "as_of": "2026-12-20 20:57 ET", "hits": [
+        {"symbol": "AVGO", "setups": ["breakout", "relvol"], "price": 391.05, "change_pct": 0.51, "volume": 100374818,
+         "name": "Broadcom Inc"},
+        {"symbol": "AMZN", "setups": ["relvol"], "price": 264.38, "change_pct": 1.91, "volume": 89600000},
+        {"symbol": "LYB", "setups": ["oversold"], "price": 46.99, "change_pct": 1.05, "volume": 9100000},
+        {"symbol": "GM", "setups": ["breakout", "reclaim_ma20"], "price": 85.1, "change_pct": 2.08, "volume": 75830101}]}
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.y, self.f = os.path.join(self.d, "y.json"), os.path.join(self.d, "f.json")
+        for p, doc in ((self.y, self.YAHOO), (self.f, self.FINVIZ)):
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(doc, fh)
+
+    def tearDown(self):
+        shutil.rmtree(self.d)
+
+    def test_agree_maps_breakout_names_and_sorts(self):
+        hits = scan.combine_watchlists([("yahoo", self.YAHOO), ("finviz", self.FINVIZ)])
+        self.assertEqual([(h["symbol"], h["agree"]) for h in hits], [
+            ("AVGO", ["breakout"]), ("LYB", ["oversold"]), ("AMZN", []), ("GM", []), ("SHOP", [])])
+        avgo = hits[0]
+        self.assertEqual(avgo["sources"], ["yahoo", "finviz"])
+        self.assertEqual(avgo["setups"], ["yahoo:breakout_20d", "finviz:breakout", "finviz:relvol"])
+        self.assertEqual((avgo["name"], avgo["rsi"], avgo["change_pct"], avgo["volume"]),
+                         ("Broadcom Inc", 67.5, 0.51, 100374818))
+
+    def test_end_to_end_and_agree_only(self):
+        out = os.path.join(self.d, "c.json")
+        code, text, _ = run(["combine", self.y, self.f, "--out", out, "--now", "2026-12-21 09:00"])
+        self.assertEqual(code, 0)
+        self.assertIn("5 unique stocks: 3 on all 2 lists, 2 flagged for the same setup by two or more "
+                      "(1 breakout, 1 oversold); 1 only on yahoo, 1 only on finviz.", text)
+        with open(out, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        self.assertEqual(doc["mode"], "combined")
+        self.assertEqual(scan.symbols_from_file(out), ["AVGO", "LYB", "AMZN", "GM", "SHOP"])
+        code, text, _ = run(["combine", self.y, self.f, "--agree-only", "--json", "--no-write"])
+        self.assertEqual([h["symbol"] for h in json.loads(text)["hits"]], ["AVGO", "LYB"])
+
+    def test_plain_errors(self):
+        code, _, err = run(["combine", self.y, "--no-write"])
+        self.assertIn("two or more", err)
+        code, _, err = run(["combine", self.y, os.path.join(self.d, "nope.json"), "--no-write"])
+        self.assertIn("no watchlist at", err)
+        out = os.path.join(self.d, "c.json")
+        run(["combine", self.y, self.f, "--out", out])
+        code, _, err = run(["combine", self.y, out, "--no-write"])
+        self.assertEqual(code, 1)
+        self.assertIn("already a combined list", err)
+
+    def test_same_mode_twice_gets_its_own_label(self):
+        hits = scan.combine_watchlists([("finviz", self.FINVIZ), ("finviz2", self.FINVIZ)])
+        self.assertEqual(hits[0]["sources"], ["finviz", "finviz2"])
+        code, text, _ = run(["combine", self.f, self.f, "--json", "--no-write"])
+        self.assertEqual(sorted(json.loads(text)["sources"]), ["finviz", "finviz2"])
+
+
 if __name__ == "__main__":
     unittest.main()

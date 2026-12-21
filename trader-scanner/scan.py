@@ -8,6 +8,7 @@
     python3 scan.py orb --at 10:15 --or-minutes 15    # cut the clock at 10:15 AM ET
     python3 scan.py orb --offline wall5m.json.gz --now "2026-10-19 10:15" --min-price 0
     python3 scan.py finviz --preset breakout          # Finviz Elite export (FINVIZ_AUTH) -> trader/watchlist.json
+    python3 scan.py combine                           # Yahoo + Finviz lists -> trader/watchlist-combined.json
 
 universe  Downloads Nasdaq Trader's symbol directories (nasdaqlisted.txt and
           otherlisted.txt) and keeps US-listed common stocks, ordinary shares
@@ -60,6 +61,13 @@ finviz    A Finviz Elite screener export (CSV) as the watchlist. The token is
           --preset takes a list too (breakout,gap_up) or all: one export per
           preset, merged into one watchlist, each stock once, its setups the
           presets it matched, most presets first, then most traded.
+
+combine   Merges saved watchlists (default trader/watchlist.json and
+          trader/watchlist-finviz-all.json) into trader/watchlist-combined.json:
+          each stock once, sources and setups per source, agree = the setups
+          two or more sources flagged (breakout_20d and breakout count as one).
+          Same setup on two or more first, then on more lists, then most
+          traded. --agree-only keeps only those. Reads files, fetches nothing.
 
 Bars: null closes are dropped, a bar off the 5-minute grid (the live tick,
 like 10:49:45) is dropped, and a bar counts only once it is complete
@@ -1258,6 +1266,134 @@ def cmd_finviz_multi(a, names, now, t0):
     return 0 if hits else 1
 
 
+# ---------------------------------------------------------------- combine
+
+# the same idea under each tool's name -> one family, so "both agree" can be said
+SETUP_FAMILY = {"breakout_20d": "breakout", "breakout": "breakout", "reclaim_ma20": "reclaim_ma20",
+                "oversold": "oversold"}
+SOURCE_LABEL = {"daily": "yahoo", "orb": "orb", "finviz": "finviz"}
+DEFAULT_COMBINE = ("trader/watchlist.json", "trader/watchlist-finviz-all.json")
+
+
+def read_watchlist(path):
+    if not os.path.exists(path):
+        raise ScanError("no watchlist at %s: run the scan that writes it first" % path)
+    try:
+        with open(path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except ValueError as e:
+        raise ScanError("%s is not valid JSON: %s" % (path, e))
+    if not isinstance(doc, dict) or not isinstance(doc.get("hits"), list):
+        raise ScanError("%s has no hits list" % path)
+    if doc.get("mode") == "combined":
+        raise ScanError("%s is already a combined list: combine the scans it came from" % path)
+    return doc
+
+
+def combine_watchlists(docs):
+    """[(label, doc)] -> hits: each stock once, tagged by source and setup.
+    agree = setup families two or more sources flagged. Sorted: most agreement,
+    then most sources, then most traded."""
+    merged, order = {}, []
+    for label, doc in docs:
+        for h in doc["hits"]:
+            sym = str(h.get("symbol") or "").upper()
+            if not sym:
+                continue
+            e = merged.get(sym)
+            if e is None:
+                e = merged[sym] = {"symbol": sym, "name": None, "price": None, "volume": None,
+                                   "sources": [], "by_source": {}}
+                order.append(sym)
+            setups = list(h.get("setups") or [doc.get("mode") or label])
+            if label not in e["sources"]:
+                e["sources"].append(label)
+            e["by_source"][label] = setups
+            e["name"] = e["name"] or h.get("name")
+            if h.get("price") is not None and (e["price"] is None or label == "finviz"):
+                e["price"] = h["price"]
+            if h.get("volume"):
+                e["volume"] = max(e["volume"] or 0, int(h["volume"]))
+            for k in ("rsi", "change_pct", "level"):
+                if h.get(k) is not None and k not in e:
+                    e[k] = round(h[k], 2) if isinstance(h[k], float) else h[k]
+    hits = []
+    for sym in order:
+        e = merged[sym]
+        fams = {}
+        for label, setups in e["by_source"].items():
+            for s in setups:
+                f = SETUP_FAMILY.get(s)
+                if f:
+                    fams.setdefault(f, set()).add(label)
+        e["agree"] = sorted(f for f, labels in fams.items() if len(labels) > 1)
+        e["setups"] = ["%s:%s" % (label, s) for label in e["sources"] for s in e["by_source"][label]]
+        hits.append(e)
+    hits.sort(key=lambda e: (-len(e["agree"]), -len(e["sources"]), -(e["volume"] or 0), e["symbol"]))
+    return hits
+
+
+def cmd_combine(a):
+    now = parse_now(a.now)
+    paths = a.files or list(DEFAULT_COMBINE)
+    if len(paths) < 2:
+        raise ScanError("combine wants two or more watchlists")
+    docs, seen = [], {}
+    for p in paths:
+        doc = read_watchlist(p)
+        label = SOURCE_LABEL.get(doc.get("mode"), doc.get("mode") or os.path.splitext(os.path.basename(p))[0])
+        seen[label] = seen.get(label, 0) + 1
+        if seen[label] > 1:
+            label = "%s%d" % (label, seen[label])
+        docs.append((label, doc, p))
+    hits = combine_watchlists([(lbl, d) for lbl, d, _ in docs])
+    labels = [lbl for lbl, _, _ in docs]
+    counts = {"total": len(hits), "on_all": sum(1 for h in hits if len(h["sources"]) == len(labels)),
+              "same_setup": sum(1 for h in hits if h["agree"])}
+    for lbl in labels:
+        counts[lbl + "_only"] = sum(1 for h in hits if h["sources"] == [lbl])
+    fam = {}
+    for h in hits:
+        for f in h["agree"]:
+            fam[f] = fam.get(f, 0) + 1
+    if a.agree_only:
+        hits = [h for h in hits if h["agree"]]
+    doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "combined",
+           "as_of": "; ".join("%s %s" % (lbl, d.get("as_of") or "?") for lbl, d, _ in docs),
+           "sources": {lbl: {"file": p, "mode": d.get("mode"), "hits": len(d["hits"])} for lbl, d, p in docs},
+           "universe": counts["total"], "scanned": counts["total"], "failed": 0,
+           "counts": counts, "agree_by_setup": fam, "agree_only": bool(a.agree_only),
+           "sort": "same setup on two or more sources, then on more sources, then most traded",
+           "note": NOTE, "hits": hits}
+    if not a.no_write:
+        write_json(a.out, doc)
+    if a.json:
+        print(json.dumps(doc, indent=2))
+        return 0 if hits else 1
+    print("Combined %d watchlists, %s ET:" % (len(docs), to_eastern(now).strftime("%a %Y-%m-%d %H:%M")))
+    for lbl, d, p in docs:
+        print("  %-8s %5s hits  %s (%s)" % (lbl, "{:,}".format(len(d["hits"])), p, d.get("as_of") or "no date"))
+    print("%s unique stocks: %s on all %d lists, %s flagged for the same setup by two or more%s; %s." % (
+        "{:,}".format(counts["total"]), "{:,}".format(counts["on_all"]), len(labels),
+        "{:,}".format(counts["same_setup"]),
+        (" (%s)" % ", ".join("%d %s" % (fam[f], f) for f in sorted(fam, key=lambda f: -fam[f]))) if fam else "",
+        ", ".join("%s only on %s" % ("{:,}".format(counts[lbl + "_only"]), lbl) for lbl in labels)))
+    if a.agree_only:
+        print("Kept only the %s with the same setup on two or more (--agree-only)." % "{:,}".format(len(hits)))
+    print("Same setup on two or more first, then on more lists, then most traded:")
+    for h in hits[:a.show]:
+        print("  %-6s %10s  %-14s %s" % (h["symbol"], money(h["price"]) if h["price"] is not None else "-",
+                                         "+".join(h["agree"]) or "-",
+                                         "  ".join("%s=%s" % (lbl, "+".join(h["by_source"][lbl]))
+                                                   for lbl in h["sources"])))
+    if len(hits) > a.show:
+        print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
+    if not a.no_write:
+        print("Wrote %s (mode combined, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print("Two tools agreeing means two versions of a rule fired, not a better trade. " + NOTE)
+    return 0 if hits else 1
+
+
 def cmd_finviz(a):
     t0 = time.time()
     now = parse_now(a.now)
@@ -1371,12 +1507,24 @@ def main(argv=None):
     p.add_argument("--show", type=int, default=50, help="hits to print (all are written)")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--json", action="store_true")
+
+    p = sub.add_parser("combine", help="merge saved watchlists into one, tagged by source and setup")
+    p.add_argument("files", nargs="*", metavar="WATCHLIST",
+                   help="two or more watchlist.json files (default: %s)" % " and ".join(DEFAULT_COMBINE))
+    p.add_argument("--agree-only", action="store_true",
+                   help="keep only stocks two or more sources flagged for the same setup")
+    p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" New York, or ...Z)')
+    p.add_argument("--out", default="trader/watchlist-combined.json")
+    p.add_argument("--no-write", action="store_true")
+    p.add_argument("--show", type=int, default=30, help="hits to print (all are written)")
+    p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "finviz": cmd_finviz}[a.cmd](a)
+        return {"universe": cmd_universe, "daily": cmd_daily, "orb": cmd_orb, "finviz": cmd_finviz,
+                "combine": cmd_combine}[a.cmd](a)
     except ScanError as e:
         print("scan.py: %s" % e, file=sys.stderr)
         return 1

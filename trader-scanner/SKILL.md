@@ -37,6 +37,8 @@ python3 "${CLAUDE_SKILL_DIR}/scan.py" orb --watchlist trader/watchlist.json --js
 python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --preset breakout       # Finviz Elite export -> trader/watchlist.json
 python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --preset all            # every preset merged into one watchlist
 python3 "${CLAUDE_SKILL_DIR}/scan.py" finviz --url "https://finviz.com/screener.ashx?v=111&f=..."
+python3 "${CLAUDE_SKILL_DIR}/scan.py" combine                        # Yahoo + Finviz -> trader/watchlist-combined.json
+python3 "${CLAUDE_SKILL_DIR}/scan.py" combine A.json B.json --agree-only
 ```
 
 Flags: `--min-price 5` and `--min-volume` (daily 1,000,000, orb 0),
@@ -52,6 +54,7 @@ reason is one plain line).
 | --- | --- |
 | `trader/universe.txt` | written by `universe`: one `SYMBOL\|Name` a line, read by `daily` and `orb` |
 | `trader/watchlist.json` | written by `daily`, `orb` and `finviz`: `mode`, `as_of`, `universe`, `scanned`, `failed`, `hits[]`. trader-news and trader-entry read `hits[].symbol` |
+| `trader/watchlist-combined.json` | written by `combine`: each stock once, `sources`, `by_source`, `agree`, `setups` as `source:setup` |
 | `trader/config.json` | read by `orb`: `no_entries_after` (default 15:30) |
 
 ## The universe
@@ -172,6 +175,26 @@ Finviz is a screen of whatever its filters say, at the time of the export. It
 does not add bars, a range or a level: `/trader-entry` still fetches bars from
 Yahoo.
 
+## Combining watchlists
+
+`scan.py combine` merges two or more saved watchlists into one. With no files
+it reads `trader/watchlist.json` (the Yahoo daily scan) and
+`trader/watchlist-finviz-all.json` (`finviz --preset all --out ...`), and it
+writes `trader/watchlist-combined.json`, so the main watchlist is left alone.
+It reads files only and fetches nothing: run the scans first, and again before
+combining when they are stale.
+
+Each stock appears once with `sources` (yahoo, finviz, orb), `by_source` (each
+source's setups), `setups` (`yahoo:breakout_20d`, `finviz:relvol`...) and
+`agree`: the setups two or more sources flagged. `breakout_20d` (closing high)
+and Finviz `breakout` (intraday high) count as one, so agreeing there means it
+both touched a new high and closed above its prior closes. The list is sorted
+same setup on two or more first, then on more lists, then most traded.
+`--agree-only` keeps only the agreeing stocks. A combined list cannot be
+combined again.
+
+Two tools agreeing means two versions of a rule fired, not a better trade.
+
 ## Data and limits
 
 - Yahoo's chart and spark endpoints are free, unofficial and can lag. Bars are
@@ -191,6 +214,7 @@ Yahoo.
    closer to the price now.
    With Finviz Elite set up, `scan.py finviz --preset ...` (or the user's own
    screener link) is a fast alternative to steps 2 and 3.
+   `scan.py combine` then merges the Yahoo and Finviz lists, agreement first.
 4. The user picks one chart. Hand it on: `/trader-news TICKER` (what is moving
    it), then `/trader-entry TICKER` (the entry bar by bar). Never pick for them.
 
